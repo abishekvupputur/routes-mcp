@@ -1,0 +1,248 @@
+name: CI
+
+# One build, shared as an artifact: `build` makes the image, `trivy` and `snyk` scan it in parallel, and
+# `image (current)` passes only if all checks did, then pushes exactly that image (not on PRs).
+# main: `latest` and `sha-<short>`, to Docker Hub and ghcr.io.
+# Version tag (`git tag v0.2.0 && git push origin v0.2.0`, must match VERSION): `0.2.0`, `0.2` and
+# `latest`, and a GitHub release with generated notes.
+# Weekly: main again, plus this workflow on the newest release tag, so a pinned deploy gets OS fixes
+# (`X.Y.Z` and `X.Y` are pushed again, `latest` isn't).
+# CodeQL runs from GitHub's default setup (repo settings), not from here.
+#
+# Third-party actions are pinned to commit SHAs (a tag can be repointed); the comment says which version.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ["v*"]
+  schedule:
+    - cron: "0 5 * * 1"   # Mondays 05:00 UTC: fresh OS packages and scan databases
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: docker.io/${{ vars.DOCKERHUB_USERNAME || 'local' }}/routes-mcp
+  GHCR_IMAGE: ghcr.io/${{ github.repository }}   # GitHub Packages, shown on the repo page
+  PUSH: ${{ github.event_name != 'pull_request' }}
+
+jobs:
+  gitleaks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0   # scan the whole history, not just the tip
+      - name: gitleaks (all commits)
+        run: |
+          docker run --rm -v "$PWD:/repo" \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
+            ghcr.io/gitleaks/gitleaks:v8.30.1 git /repo --redact --verbose
+
+  # Snyk Code: static analysis of the source (the image job's Snyk step covers dependencies and OS).
+  # Needs Snyk Code enabled in the Snyk org settings; skipped without SNYK_TOKEN (fork PRs).
+  snyk-code:
+    runs-on: ubuntu-latest
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.SNYK_TOKEN != ''
+        with:
+          persist-credentials: false
+      - name: Snyk Code
+        if: env.SNYK_TOKEN != ''
+        run: |
+          curl -sfLo /tmp/snyk https://downloads.snyk.io/cli/v1.1309.0/snyk-linux
+          echo "4802579c2818938a2f4849d270df1139f310104286a8a5c6305328a3c2eb9e1c  /tmp/snyk" | sha256sum -c -
+          chmod +x /tmp/snyk
+          /tmp/snyk code test --severity-threshold=high
+
+  hadolint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker run --rm -i hadolint/hadolint:v2.15.1 hadolint --failure-threshold warning - < Dockerfile
+
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      tags: ${{ steps.meta.outputs.tags }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A release tag and VERSION have to agree, or the image would be labelled with the wrong version.
+      - name: Check the tag matches VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          v="$(cat VERSION)"
+          [ "$GITHUB_REF_NAME" = "v$v" ] || { echo "Tag $GITHUB_REF_NAME does not match VERSION $v" >&2; exit 1; }
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: |
+            ${{ env.IMAGE }}
+            ${{ env.GHCR_IMAGE }}
+          # a new release becomes `latest`; its weekly rebuild doesn't
+          flavor: latest=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+            type=ref,event=pr
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: routes-mcp:ci
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - run: docker save routes-mcp:ci -o image.tar
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: image.tar
+          compression-level: 0
+          retention-days: 1
+
+  # Fails on CRITICAL/HIGH findings that have a fix. The results are also in Security > Code scanning.
+  trivy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write   # upload to code scanning
+    env:
+      TRIVY: docker run --rm -v ${{ github.workspace }}:/w -v trivy:/root/.cache aquasec/trivy:0.77.0 image --input /w/image.tar --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed --no-progress
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+      - run: $TRIVY --format sarif --output /w/trivy.sarif
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        with:
+          sarif_file: trivy.sarif
+          category: trivy-image
+      - run: $TRIVY --exit-code 1
+
+  # Snyk CLI pinned and checksum-verified (no version-pinned Snyk image exists). Skipped without
+  # SNYK_TOKEN (PRs from forks get no secrets). Like Trivy's --ignore-unfixed: only high/critical
+  # findings that have an upgrade fail the run; unfixed ones (base-image Debian packages, diskcache)
+  # are listed in the log but can't be acted on.
+  snyk:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.SNYK_TOKEN != ''
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.SNYK_TOKEN != ''
+        with:
+          name: image
+      - name: Snyk
+        if: env.SNYK_TOKEN != ''
+        run: |
+          curl -sfLo snyk https://downloads.snyk.io/cli/v1.1309.0/snyk-linux
+          echo "4802579c2818938a2f4849d270df1139f310104286a8a5c6305328a3c2eb9e1c  snyk" | sha256sum -c -
+          chmod +x snyk
+          ./snyk container test docker-archive:image.tar --file=Dockerfile --severity-threshold=high --fail-on=upgradable
+
+  # The ruleset for main requires this check by this name. always(): a skipped job would count as passed.
+  image:
+    name: image (current)
+    if: always()
+    needs: [gitleaks, snyk-code, hadolint, build, trivy, snyk]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write   # push to ghcr.io with the job's GITHUB_TOKEN
+    steps:
+      - name: All checks passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          [ "$RESULTS" = "success success success success success success" ]
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.PUSH == 'true'
+        with:
+          name: image
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: env.PUSH == 'true'
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: env.PUSH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Push the scanned image
+        if: env.PUSH == 'true'
+        env:
+          TAGS: ${{ needs.build.outputs.tags }}
+        run: |
+          docker load -i image.tar
+          for t in $TAGS; do docker tag routes-mcp:ci "$t"; docker push -q "$t"; done
+
+  # Runs this workflow on the newest release's tag (weekly and manual runs on main).
+  rebuild-release:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write   # start the run
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - run: gh workflow run ci.yml --ref "$(gh release view --json tagName -q .tagName)"
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # create the release; only this job can write
+    steps:
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ env.IMAGE }}
+          GHCR_IMAGE: ${{ env.GHCR_IMAGE }}
+        # The download is the Docker image: the notes start with its Docker Hub page and pull commands.
+        run: |
+          hub="${IMAGE#docker.io/}"
+          v="${GITHUB_REF_NAME#v}"
+          {
+            echo "## Download"
+            echo
+            echo "[**Docker Hub: $hub**](https://hub.docker.com/r/$hub/tags?name=$v)"
+            echo
+            echo '```sh'
+            echo "docker pull $hub:$v"
+            echo "# or from GitHub Packages:"
+            echo "docker pull $GHCR_IMAGE:$v"
+            echo '```'
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --notes-file notes.md

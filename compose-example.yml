@@ -1,0 +1,16 @@
+# Copy to compose.yml, fill in the settings, put the secrets in .env (see .env.example), then: docker compose up -d
+services:
+  routes-mcp:
+    image: abishekvupputur/routes-mcp:2.0
+    env_file: .env          # secrets only
+    restart: unless-stopped
+    ports: ["127.0.0.1:8000:8000"]   # put HTTPS in front (reverse proxy or tunnel)
+    volumes: [mcp-data:/data]
+    environment:
+      PUBLIC_URL: https://routes.example.com
+      OIDC_CONFIG_URL: https://idp.example.com/.well-known/openid-configuration
+      OIDC_CLIENT_ID: routes-mcp
+      TRANSITOUS_CONTACT: you@example.com
+
+volumes:
+  mcp-data:
