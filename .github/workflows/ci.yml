@@ -3,10 +3,10 @@ name: CI
 # One build, shared as an artifact: `build` makes the image, `trivy` and `snyk` scan it in parallel, and
 # `image (current)` passes only if all checks did, then pushes exactly that image (not on PRs).
 # main: `latest` and `sha-<short>`, to Docker Hub and ghcr.io.
-# Version tag (`git tag v0.2.0 && git push origin v0.2.0`, must match VERSION): `0.2.0`, `0.2` and
-# `latest`, and a GitHub release with generated notes.
-# Weekly: main again, plus this workflow on the newest release tag, so a pinned deploy gets OS fixes
-# (`X.Y.Z` and `X.Y` are pushed again, `latest` isn't).
+# Version tag (`git tag v0.2.0 && git push origin v0.2.0`, must match VERSION): `0.2.0` and `0.2`,
+# and a GitHub release with generated notes.
+# Nightly: main again. Weekly: also this workflow on the newest release tag, so a pinned deploy gets OS fixes
+# (`X.Y.Z` and `X.Y` are pushed again).
 # CodeQL runs from GitHub's default setup (repo settings), not from here.
 #
 # Third-party actions are pinned to commit SHAs (a tag can be repointed); the comment says which version.
@@ -17,7 +17,8 @@ on:
     branches: [main]
     tags: ["v*"]
   schedule:
-    - cron: "0 5 * * 1"   # Mondays 05:00 UTC: fresh OS packages and scan databases
+    - cron: "0 1 * * *"   # nightly: `latest` with fresh OS packages
+    - cron: "0 5 * * 1"   # Mondays: also the newest release (and Snyk)
   workflow_dispatch:
 
 permissions:
@@ -51,7 +52,7 @@ jobs:
   snyk-code:
     runs-on: ubuntu-latest
     env:
-      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+      SNYK_TOKEN: ${{ github.event.schedule != '0 1 * * *' && secrets.SNYK_TOKEN || '' }}   # not nightly: monthly test limit
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: env.SNYK_TOKEN != ''
@@ -95,8 +96,7 @@ jobs:
           images: |
             ${{ env.IMAGE }}
             ${{ env.GHCR_IMAGE }}
-          # a new release becomes `latest`; its weekly rebuild doesn't
-          flavor: latest=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+          flavor: latest=false   # only main is `latest`: servers run it and check it was built there
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=semver,pattern={{version}}
@@ -149,7 +149,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     env:
-      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+      SNYK_TOKEN: ${{ github.event.schedule != '0 1 * * *' && secrets.SNYK_TOKEN || '' }}   # not nightly: monthly test limit
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: env.SNYK_TOKEN != ''
@@ -230,7 +230,7 @@ jobs:
 
   # Runs this workflow on the newest release's tag (weekly and manual runs on main).
   rebuild-release:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    if: github.ref == 'refs/heads/main' && (github.event.schedule == '0 5 * * 1' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
       contents: read
