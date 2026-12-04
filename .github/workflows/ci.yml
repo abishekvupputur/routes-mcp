@@ -175,6 +175,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       packages: write   # push to ghcr.io with the job's GITHUB_TOKEN
+      id-token: write   # sign the attestation
+      attestations: write
     steps:
       - name: All checks passed
         env:
@@ -198,12 +200,33 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - name: Push the scanned image
+        id: push
         if: env.PUSH == 'true'
         env:
           TAGS: ${{ needs.build.outputs.tags }}
         run: |
           docker load -i image.tar
-          for t in $TAGS; do docker tag routes-mcp:ci "$t"; docker push -q "$t"; done
+          for t in $TAGS; do
+            docker tag routes-mcp:ci "$t"
+            digest=$(docker push "$t" | grep -o 'sha256:[0-9a-f]*' | tail -1)
+            case $t in ghcr.io/*) r=ghcr ;; *) r=hub ;; esac
+            echo "$r=$digest" | tee -a "$GITHUB_OUTPUT"
+          done
+      # Signed proof that this workflow built exactly this image. Servers check it before they pull.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        if: env.PUSH == 'true'
+        with:
+          subject-name: index.docker.io/${{ vars.DOCKERHUB_USERNAME }}/routes-mcp
+          subject-digest: ${{ steps.push.outputs.hub }}
+          push-to-registry: true
+          create-storage-record: false
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        if: env.PUSH == 'true'
+        with:
+          subject-name: ${{ env.GHCR_IMAGE }}
+          subject-digest: ${{ steps.push.outputs.ghcr }}
+          push-to-registry: true
+          create-storage-record: false
 
   # Runs this workflow on the newest release's tag (weekly and manual runs on main).
   rebuild-release:
