@@ -2,4 +2,4 @@ fastmcp==4.2.7
 httpx
 cryptography
 py-key-value-aio[disk]
-certifi>=2026.10.19   # GHSA-6q48-6c7w-9gw2 (Trivy, 2026-10-21)
+certifi>=2026.11.20   # GHSA-6q48-6c7w-9gw2 (Trivy, 2026-10-21)
