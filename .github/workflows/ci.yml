@@ -16,10 +16,13 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
-  schedule:
-    - cron: "55 1 * * *"   # nightly: `latest` with fresh OS packages
-    - cron: "55 5 * * 1"   # Mondays: also the newest release (and Snyk)
-  workflow_dispatch:
+  workflow_dispatch:   # started by bigfootpi's ci-dispatch cron (GitHub's schedule started runs up to 12 h late)
+    inputs:
+      kind:
+        description: "release: also the newest release and Snyk (Mondays, and the default by hand); nightly: latest only"
+        type: choice
+        options: [release, nightly]
+        default: release
 
 permissions:
   contents: read
@@ -52,7 +55,7 @@ jobs:
   snyk-code:
     runs-on: ubuntu-latest
     env:
-      SNYK_TOKEN: ${{ github.event.schedule != '55 1 * * *' && secrets.SNYK_TOKEN || '' }}   # not nightly: monthly test limit
+      SNYK_TOKEN: ${{ inputs.kind != 'nightly' && secrets.SNYK_TOKEN || '' }}   # not nightly: monthly test limit
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: env.SNYK_TOKEN != ''
@@ -149,7 +152,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     env:
-      SNYK_TOKEN: ${{ github.event.schedule != '55 1 * * *' && secrets.SNYK_TOKEN || '' }}   # not nightly: monthly test limit
+      SNYK_TOKEN: ${{ inputs.kind != 'nightly' && secrets.SNYK_TOKEN || '' }}   # not nightly: monthly test limit
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: env.SNYK_TOKEN != ''
@@ -230,7 +233,7 @@ jobs:
 
   # Runs this workflow on the newest release's tag (weekly and manual runs on main).
   rebuild-release:
-    if: github.ref == 'refs/heads/main' && (github.event.schedule == '55 5 * * 1' || github.event_name == 'workflow_dispatch')
+    if: github.ref == 'refs/heads/main' && inputs.kind == 'release'
     runs-on: ubuntu-latest
     permissions:
       contents: read
